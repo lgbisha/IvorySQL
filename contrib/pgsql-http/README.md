@@ -21,6 +21,8 @@ cmake --install build-http
 
 The static dependency triplet supplies libcurl and the POSIX regex library for
 response headers without requiring additional DLLs in the server's search path.
+The MSVC build declares the SQL functions with the SDK's export attribute
+before pgsql-http's plain forward declarations so their DLL linkage agrees.
 Installation writes the module, control file and upgrade scripts into the SDK
 selected by `PG_CONFIG`; use a disposable installation when testing.
 

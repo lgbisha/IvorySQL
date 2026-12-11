@@ -39,6 +39,7 @@ if(WIN32)
                              "${server_include}/port/win32")
   target_include_directories(http PRIVATE "${client_include}")
   target_compile_definitions(http PRIVATE strcasecmp=_stricmp strncasecmp=_strnicmp)
+  target_compile_options(http PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/win32-exports.h")
   target_link_libraries(http PRIVATE "${sdk_lib}/postgres.lib" rxspencer)
 endif()
 

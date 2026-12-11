@@ -22,16 +22,11 @@ def main(psql):
     sql = """
         BEGIN;
         CREATE EXTENSION http;
-        SELECT http_set_curlopt('CURLOPT_PROXY', '');
+        SELECT http_set_curlopt('CURLOPT_PROXY', '') AS proxy_disabled \\gset
         SELECT status = 200 AND content = 'loopback ok' AND EXISTS (
             SELECT FROM unnest(headers) WHERE lower(field) = 'x-ivory-test'
             AND btrim(value, E' \\r\\n') = 'matched'
-        ) AS valid FROM http_get(:'endpoint') \\gset
-        \\if :valid
-        \\else
-          \\echo Unexpected HTTP response
-          SELECT 1/0;
-        \\endif
+        ) FROM http_get(:'endpoint');
         ROLLBACK;
     """
     with HTTPServer(("127.0.0.1", 0), Fixture) as server:
@@ -39,9 +34,12 @@ def main(psql):
         worker.start()
         try:
             endpoint = f"http://127.0.0.1:{server.server_port}/probe"
-            subprocess.run([psql, "-X", "-w", "-v", "ON_ERROR_STOP=1", "-v",
-                            f"endpoint={endpoint}", "-f", "-"], input=sql,
-                           text=True, check=True, timeout=30)
+            result = subprocess.run(
+                [psql, "-XqAtw", "-v", "ON_ERROR_STOP=1", "-v",
+                 f"endpoint={endpoint}", "-f", "-"], input=sql,
+                stdout=subprocess.PIPE, text=True, check=True, timeout=30)
+            if result.stdout.strip() != "t":
+                raise RuntimeError("Unexpected HTTP response")
         finally:
             server.shutdown()
             worker.join()
