@@ -57,6 +57,7 @@ jobs:
           $share = & "$bin/pg_config.exe" --sharedir
           $pkglib = & "$bin/pg_config.exe" --pkglibdir
           $build = "$env:RUNNER_TEMP/system stats output"
+          $env:CL = '/std:c11'
           MSBuild.exe ./stats/system_stats.vcxproj /nologo /t:Build /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 "/p:PG_INCLUDE_DIR=$(Split-Path -Parent $server)" "/p:PG_LIB_DIR=$lib" "/p:OutDir=$build/bin/" "/p:IntDir=$build/obj/"
           Copy-Item -LiteralPath "$build/bin/system_stats.dll" -Destination $pkglib
           Copy-Item ./stats/system_stats.control, ./stats/system_stats--*.sql -Destination "$share/extension"
