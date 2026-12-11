@@ -1,11 +1,11 @@
-name: Check upstream system_stats against the IvorySQL Windows SDK
+name: Validate signed system_stats integration on Windows
 on:
   push:
     branches: [ci/3314-sdk-preflight]
 permissions:
   contents: read
 jobs:
-  preflight:
+  verify:
     if: github.repository == 'lgbisha/IvorySQL'
     runs-on: windows-2022
     timeout-minutes: 30
@@ -13,6 +13,12 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 04c2a550aa247d76c84fad4d9fd8690271184b0f
+          path: candidate
+          persist-credentials: false
+          sparse-checkout: contrib/system_stats
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: Muzzammil242/IvorySQL
@@ -36,7 +42,7 @@ jobs:
           $flex = Get-ChildItem "$env:RUNNER_TEMP/winflex" -File -Recurse -Filter win_flex.exe | Select-Object -First 1
           if (-not $flex) { throw 'win_flex.exe not found' }
           Add-Content $env:GITHUB_PATH $flex.DirectoryName
-      - name: Build SDK and upstream extension then call its Windows collector
+      - name: Build Windows SDK, run the signed script, and test the installed extension
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
@@ -52,21 +58,26 @@ jobs:
             Pop-Location
           }
           $bin = "$prefix/bin"
-          $server = & "$bin/pg_config.exe" --includedir-server
-          $lib = & "$bin/pg_config.exe" --libdir
           $share = & "$bin/pg_config.exe" --sharedir
           $pkglib = & "$bin/pg_config.exe" --pkglibdir
           $build = "$env:RUNNER_TEMP/system stats output"
-          $env:CL = '/std:c11'
-          MSBuild.exe ./stats/system_stats.vcxproj /nologo /t:Build /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 "/p:PG_INCLUDE_DIR=$(Split-Path -Parent $server)" "/p:PG_LIB_DIR=$lib" "/p:OutDir=$build/bin/" "/p:IntDir=$build/obj/"
-          Copy-Item -LiteralPath "$build/bin/system_stats.dll" -Destination $pkglib
-          Copy-Item ./stats/system_stats.control, ./stats/system_stats--*.sql -Destination "$share/extension"
+          $script = './candidate/contrib/system_stats/build-windows.ps1'
+          $smoke = './candidate/contrib/system_stats/smoke.sql'
+          $env:CL = '/nologo'
+          & $script -PgConfig "$bin/pg_config.exe" -SourceDir ./stats -BuildDir "$build only"
+          if (!(Test-Path -LiteralPath "$build only/bin/system_stats.dll")) { throw 'Build-only DLL missing' }
+          if (Test-Path -LiteralPath "$pkglib/system_stats.dll") { throw 'Build-only touched SDK' }
+          & $script -PgConfig "$bin/pg_config.exe" -SourceDir ./stats -BuildDir $build -Install
+          if ($env:CL -ne '/nologo') { throw 'Caller CL environment changed' }
+          Get-Item -LiteralPath "$pkglib/system_stats.dll", "$share/extension/system_stats.control", "$share/extension/system_stats--3.0--4.0.sql"
           $cluster = "$env:RUNNER_TEMP/ivory-db"
           $log = "$env:RUNNER_TEMP/ivory-db.log"
           & "$bin/initdb.exe" -D $cluster -m pg -U postgres -A trust --encoding=UTF8 --no-locale
           & "$bin/pg_ctl.exe" -D $cluster -l $log -o '-h 127.0.0.1 -p 55437' -w start
           try {
-            & "$bin/psql.exe" -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55437 -U postgres -d postgres -c 'SELECT version()' -c 'BEGIN; CREATE EXTENSION system_stats' -c 'SELECT 1 / (count(*) = 1)::int AS memory_collector_ok FROM pg_sys_memory_info() WHERE total_memory > 0' -c 'ROLLBACK'
+            $flags = @('-X', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p', '55437', '-U', 'postgres', '-d', 'postgres')
+            & "$bin/psql.exe" @flags -c 'SELECT version()' -f $smoke -f $smoke -c "SELECT 1/(count(*)=0)::int AS clean FROM pg_extension WHERE extname='system_stats'"
+            & "$bin/psql.exe" @flags -c "BEGIN; CREATE EXTENSION system_stats VERSION '3.0'; ALTER EXTENSION system_stats UPDATE TO '4.0'" -c "SELECT 1/(count(*)=1)::int AS upgraded FROM pg_extension WHERE extname='system_stats' AND extversion='4.0'" -c 'SELECT 1/(count(*)=1)::int AS collector_ok FROM pg_sys_memory_info() WHERE total_memory>0' -c 'ROLLBACK'
           } finally {
             & "$bin/pg_ctl.exe" -D $cluster -w -m fast stop
           }
