@@ -43,9 +43,14 @@ jobs:
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           $prefix = "$env:RUNNER_TEMP/ivorysdk"
-          meson setup core-build windows-port --backend=ninja --buildtype=release --auto-features=disabled -Duuid=none -Dssl=none --prefix $prefix
-          meson compile -C core-build
-          meson install -C core-build --no-rebuild
+          Push-Location windows-port
+          try {
+            meson setup build --backend=ninja --buildtype=release --auto-features=disabled -Duuid=none -Dssl=none --prefix $prefix
+            meson compile -C build
+            meson install -C build --no-rebuild
+          } finally {
+            Pop-Location
+          }
           $bin = "$prefix/bin"
           $server = & "$bin/pg_config.exe" --includedir-server
           $lib = & "$bin/pg_config.exe" --libdir
