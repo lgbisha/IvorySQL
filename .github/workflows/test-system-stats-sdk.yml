@@ -1,0 +1,66 @@
+name: Check upstream system_stats against the IvorySQL Windows SDK
+on:
+  push:
+    branches: [ci/3314-sdk-preflight]
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.repository == 'lgbisha/IvorySQL'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Muzzammil242/IvorySQL
+          ref: 7c1742cde16b699045c94fe053cc8798c1e093cd
+          path: windows-port
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: EnterpriseDB/system_stats
+          ref: 30be419e34f88e55b70b47aadeed619828450710
+          path: stats
+          persist-credentials: false
+      - name: Install Windows build prerequisites
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install meson==1.7.2 ninja==1.11.1.4
+          $zip = "$env:RUNNER_TEMP/winflex.zip"
+          Invoke-WebRequest 'https://github.com/lexxmark/winflexbison/releases/download/v2.5.26/win_flex_bison-2.5.26.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ine 'd6b348e63ef2a1101298ace92f70db4ce917af9ac85afd4e822bea9aa7f9e18a') { throw 'Archive digest mismatch' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/winflex"
+          $flex = Get-ChildItem "$env:RUNNER_TEMP/winflex" -File -Recurse -Filter win_flex.exe | Select-Object -First 1
+          if (-not $flex) { throw 'win_flex.exe not found' }
+          Add-Content $env:GITHUB_PATH $flex.DirectoryName
+      - name: Build SDK and upstream extension then call its Windows collector
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $prefix = "$env:RUNNER_TEMP/ivorysdk"
+          meson setup core-build windows-port --backend=ninja --buildtype=release --auto-features=disabled -Duuid=none -Dssl=none --prefix $prefix
+          meson compile -C core-build
+          meson install -C core-build --no-rebuild
+          $bin = "$prefix/bin"
+          $server = & "$bin/pg_config.exe" --includedir-server
+          $lib = & "$bin/pg_config.exe" --libdir
+          $share = & "$bin/pg_config.exe" --sharedir
+          $pkglib = & "$bin/pg_config.exe" --pkglibdir
+          $build = "$env:RUNNER_TEMP/system stats output"
+          MSBuild.exe ./stats/system_stats.vcxproj /nologo /t:Build /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 "/p:PG_INCLUDE_DIR=$(Split-Path -Parent $server)" "/p:PG_LIB_DIR=$lib" "/p:OutDir=$build/bin/" "/p:IntDir=$build/obj/"
+          Copy-Item -LiteralPath "$build/bin/system_stats.dll" -Destination $pkglib
+          Copy-Item ./stats/system_stats.control, ./stats/system_stats--*.sql -Destination "$share/extension"
+          $cluster = "$env:RUNNER_TEMP/ivory-db"
+          $log = "$env:RUNNER_TEMP/ivory-db.log"
+          & "$bin/initdb.exe" -D $cluster -m pg -U postgres -A trust --encoding=UTF8 --no-locale
+          & "$bin/pg_ctl.exe" -D $cluster -l $log -o '-h 127.0.0.1 -p 55437' -w start
+          try {
+            & "$bin/psql.exe" -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55437 -U postgres -d postgres -c 'SELECT version()' -c 'BEGIN; CREATE EXTENSION system_stats' -c 'SELECT 1 / (count(*) = 1)::int AS memory_collector_ok FROM pg_sys_memory_info() WHERE total_memory > 0' -c 'ROLLBACK'
+          } finally {
+            & "$bin/pg_ctl.exe" -D $cluster -w -m fast stop
+          }
