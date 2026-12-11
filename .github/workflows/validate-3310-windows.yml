@@ -1,0 +1,65 @@
+name: Validate IvorySQL plpgsql_check on Windows
+on:
+  push:
+    branches: [ci/3310-windows]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'lgbisha/IvorySQL'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Muzzammil242/IvorySQL
+          ref: 7c1742cde16b699045c94fe053cc8798c1e093cd
+          path: windows-port
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: okbob/plpgsql_check
+          ref: 12c9e748218eac6c04a5dd57b4a6974826fbbf6d
+          path: extension-src
+          persist-credentials: false
+      - name: Install build prerequisites
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install meson==1.7.2 ninja==1.11.1.4
+          $zip = "$env:RUNNER_TEMP/winflex.zip"
+          Invoke-WebRequest 'https://github.com/lexxmark/winflexbison/releases/download/v2.5.26/win_flex_bison-2.5.26.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ine 'd6b348e63ef2a1101298ace92f70db4ce917af9ac85afd4e822bea9aa7f9e18a') { throw 'Archive digest mismatch' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/winflex"
+          $flex = Get-ChildItem "$env:RUNNER_TEMP/winflex" -File -Recurse -Filter win_flex.exe | Select-Object -First 1
+          if (-not $flex) { throw 'win_flex.exe not found' }
+          Add-Content $env:GITHUB_PATH $flex.DirectoryName
+      - name: Build target SDK and extension, then test the installed DLL
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $prefix = "$env:RUNNER_TEMP/ivorysdk"
+          meson setup core-build windows-port --backend=ninja --buildtype=release --auto-features=disabled -Duuid=none -Dssl=none --prefix $prefix
+          meson compile -C core-build
+          meson install -C core-build --no-rebuild
+          $bin = "$prefix/bin"
+          & ./contrib/plpgsql_check/build-windows.ps1 -PgConfig "$bin/pg_config.exe" -SourceDir extension-src -BuildDir extension-build -Install
+          $pkglibdir = & "$bin/pg_config.exe" --pkglibdir
+          Get-Item -LiteralPath (Join-Path $pkglibdir plpgsql_check.dll)
+          $cluster = "$env:RUNNER_TEMP/check-db"
+          $log = "$env:RUNNER_TEMP/check-db.log"
+          & "$bin/initdb.exe" -D $cluster -m pg -U postgres -A trust --encoding=UTF8 --no-locale
+          & "$bin/pg_ctl.exe" -D $cluster -l $log -o '-h 127.0.0.1 -p 55437' -w start
+          try {
+            & "$bin/psql.exe" -X -h 127.0.0.1 -p 55437 -U postgres -d postgres -c 'SELECT version()' -f ./contrib/plpgsql_check/smoke.sql -f ./contrib/plpgsql_check/smoke.sql
+          } finally {
+            & "$bin/pg_ctl.exe" -D $cluster -w -m fast stop
+            if (Test-Path $log) { Get-Content $log -Tail 20 }
+          }
