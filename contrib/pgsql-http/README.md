@@ -10,7 +10,7 @@ From the root of this repository:
 
 ```powershell
 git clone --branch v1.7.2 --depth 1 https://github.com/pramsey/pgsql-http.git http-src
-& "$env:VCPKG_ROOT/vcpkg.exe" install 'curl[core,schannel]:x64-windows-static-md' 'rxspencer:x64-windows-static-md'
+& "$env:VCPKG_ROOT/vcpkg.exe" install 'curl[core,ssl]:x64-windows-static-md' 'rxspencer:x64-windows-static-md'
 cmake -S contrib/pgsql-http -B build-http -G Ninja -DCMAKE_BUILD_TYPE=Release `
   "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
   -DVCPKG_TARGET_TRIPLET=x64-windows-static-md `

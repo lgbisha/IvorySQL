@@ -48,7 +48,7 @@ jobs:
           $sdk = "$env:RUNNER_TEMP/ivorysdk"
           $bin = "$sdk/bin"
           $vcpkg = $env:VCPKG_INSTALLATION_ROOT
-          & "$vcpkg/vcpkg.exe" install --classic 'curl[core,schannel]:x64-windows-static-md' 'rxspencer:x64-windows-static-md'
+          & "$vcpkg/vcpkg.exe" install --classic 'curl[core,ssl]:x64-windows-static-md' 'rxspencer:x64-windows-static-md'
           Push-Location windows-port
           try {
             meson setup build --backend=ninja --buildtype=release --auto-features=disabled -Duuid=none -Dssl=none --prefix $sdk
