@@ -1,0 +1,74 @@
+name: Check pgsql-http with a Windows IvorySQL SDK
+on:
+  push:
+    branches: [ci/3309-http-preflight]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'lgbisha/IvorySQL'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: contrib/pgsql-http
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Muzzammil242/IvorySQL
+          ref: 7c1742cde16b699045c94fe053cc8798c1e093cd
+          persist-credentials: false
+          path: windows-port
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: pramsey/pgsql-http
+          ref: ee52345b5929f63a3871685f85974f34b5fa8508
+          persist-credentials: false
+          path: http-src
+      - name: Install build tools
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install meson==1.7.2 ninja==1.11.1.4
+          $zip = "$env:RUNNER_TEMP/flex.zip"
+          Invoke-WebRequest 'https://github.com/lexxmark/winflexbison/releases/download/v2.5.26/win_flex_bison-2.5.26.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ine 'd6b348e63ef2a1101298ace92f70db4ce917af9ac85afd4e822bea9aa7f9e18a') { throw 'Archive digest mismatch' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/flex"
+          $tool = Get-ChildItem "$env:RUNNER_TEMP/flex" -Recurse -File -Filter win_flex.exe | Select-Object -First 1
+          Add-Content $env:GITHUB_PATH $tool.DirectoryName
+      - name: Build the SDK and the extension; exercise a local HTTP request twice
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $sdk = "$env:RUNNER_TEMP/ivorysdk"
+          $bin = "$sdk/bin"
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          & "$vcpkg/vcpkg.exe" install --classic 'curl[core,schannel]:x64-windows-static-md' 'rxspencer:x64-windows-static-md'
+          Push-Location windows-port
+          try {
+            meson setup build --backend=ninja --buildtype=release --auto-features=disabled -Duuid=none -Dssl=none --prefix $sdk
+            meson compile -C build
+            meson install -C build --no-rebuild
+          } finally { Pop-Location }
+          $out = "$env:RUNNER_TEMP/build http"
+          cmake -S contrib/pgsql-http -B $out -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$vcpkg/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md "-DPG_CONFIG=$bin/pg_config.exe" "-DHTTP_SOURCE_DIR=$PWD/http-src"
+          cmake --build $out
+          cmake --install $out
+          $lib = & "$bin/pg_config.exe" --pkglibdir
+          $share = & "$bin/pg_config.exe" --sharedir
+          Get-Item "$lib/http.dll", "$share/extension/http.control", "$share/extension/http--1.6--1.7.sql"
+          $db = "$env:RUNNER_TEMP/ivorydb"
+          $env:PGHOST = '127.0.0.1'; $env:PGPORT = '55438'; $env:PGUSER = 'postgres'; $env:PGDATABASE = 'postgres'
+          & "$bin/initdb.exe" -D $db -m pg -U postgres -A trust --no-locale --encoding=UTF8
+          & "$bin/pg_ctl.exe" -D $db -l "$db/log" -o '-h 127.0.0.1 -p 55438' -w start
+          try {
+            & "$bin/psql.exe" -XAtc 'SELECT version()'
+            python contrib/pgsql-http/test-loopback.py "$bin/psql.exe"
+            python contrib/pgsql-http/test-loopback.py "$bin/psql.exe"
+            & "$bin/psql.exe" -XAtc "SELECT 1/(count(*)=0)::int FROM pg_extension WHERE extname='http'"
+          } finally { & "$bin/pg_ctl.exe" -D $db -w -m fast stop }
