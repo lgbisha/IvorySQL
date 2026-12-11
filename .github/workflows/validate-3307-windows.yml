@@ -1,0 +1,92 @@
+name: Validate optional ddlx packaging on Windows
+on:
+  push:
+    branches: [ci/3307-windows]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'lgbisha/IvorySQL'
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 1ef8a52af8098e97d958889a7ee31da754384f5d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Muzzammil242/IvorySQL
+          ref: 7c1742cde16b699045c94fe053cc8798c1e093cd
+          path: windows-port
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lacanoid/pgddl
+          ref: ce25fbc2509b58ccc859730bd3e0433321beefec
+          path: pgddl source
+          persist-credentials: false
+      - name: Apply signed change and install build tools
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $patch = "$env:RUNNER_TEMP/ddlx.patch"
+          git diff --binary "--output=$patch" HEAD^ HEAD
+          git -C windows-port apply --check $patch
+          git -C windows-port apply $patch
+          python -m pip install meson==1.7.2 ninja==1.11.1.4
+          $zip = "$env:RUNNER_TEMP/winflex.zip"
+          Invoke-WebRequest 'https://github.com/lexxmark/winflexbison/releases/download/v2.5.26/win_flex_bison-2.5.26.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ine 'd6b348e63ef2a1101298ace92f70db4ce917af9ac85afd4e822bea9aa7f9e18a') { throw 'Archive digest mismatch' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/winflex"
+          $flex = Get-ChildItem "$env:RUNNER_TEMP/winflex" -File -Recurse -Filter win_flex.exe | Select-Object -First 1
+          if (-not $flex) { throw 'win_flex.exe not found' }
+          Add-Content $env:GITHUB_PATH $flex.DirectoryName
+      - name: Verify default and opt-in builds and install the server
+        working-directory: windows-port
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $prefix = "$env:RUNNER_TEMP/ivorysdk"
+          meson setup build --backend=ninja --buildtype=release --auto-features=disabled -Duuid=none -Dssl=none --prefix $prefix
+          $targets = (meson introspect --targets build | Out-String) | ConvertFrom-Json
+          if ('ddlx-sql' -in $targets.name) { throw 'ddlx-sql unexpectedly enabled by default' }
+          $source = (Resolve-Path '../pgddl source').Path
+          meson setup --reconfigure build "-Dpgddl_source=$source"
+          meson compile -C build ddlx-sql
+          meson install -C build
+          $share = & "$prefix/bin/pg_config.exe" --sharedir
+          Get-Item "$share/extension/ddlx.control", "$share/extension/ddlx--0.32.sql"
+      - name: Recreate a table from extracted DDL and check constraints
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bin = "$env:RUNNER_TEMP/ivorysdk/bin"
+          $cluster = "$env:RUNNER_TEMP/ddlx-db"
+          $log = "$env:RUNNER_TEMP/ddlx-db.log"
+          $sql = "$env:RUNNER_TEMP/roundtrip.sql"
+          @'
+          SELECT version();
+          BEGIN;
+          CREATE EXTENSION ddlx;
+          CREATE TABLE ddlx_example (id integer PRIMARY KEY, label varchar(12) NOT NULL);
+          SELECT ddlx_create('ddlx_example'::regclass) AS ddl \gset
+          DROP TABLE ddlx_example;
+          :ddl
+          SELECT 1/(count(*) = 1)::int AS recreated_column FROM pg_attribute WHERE attrelid = 'ddlx_example'::regclass AND attname = 'label' AND format_type(atttypid, atttypmod) = 'character varying(12)' AND attnotnull;
+          SELECT 1/(count(*) = 1)::int AS recreated_primary_key FROM pg_constraint WHERE conrelid = 'ddlx_example'::regclass AND contype = 'p';
+          ROLLBACK;
+          SELECT 1/(count(*) = 0)::int AS clean FROM pg_extension WHERE extname = 'ddlx';
+          '@ | Set-Content -Encoding utf8NoBOM $sql
+          & "$bin/initdb.exe" -D $cluster -m pg -U postgres -A trust --encoding=UTF8 --no-locale
+          & "$bin/pg_ctl.exe" -D $cluster -l $log -o '-h 127.0.0.1 -p 55437' -w start
+          try {
+            & "$bin/psql.exe" -X -h 127.0.0.1 -p 55437 -U postgres -d postgres -v ON_ERROR_STOP=1 -f $sql
+          } finally {
+            & "$bin/pg_ctl.exe" -D $cluster -w -m fast stop
+            if (Test-Path $log) { Get-Content $log -Tail 20 }
+          }
