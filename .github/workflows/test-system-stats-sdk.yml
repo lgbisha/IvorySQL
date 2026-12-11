@@ -1,4 +1,4 @@
-name: Validate signed system_stats integration on Windows
+name: Validate system_stats MSBuild selection fix on Windows
 on:
   push:
     branches: [ci/3314-sdk-preflight]
@@ -19,6 +19,20 @@ jobs:
           path: candidate
           persist-credentials: false
           sparse-checkout: contrib/system_stats
+      - name: Verify the one-line review candidate without changing the signed branch
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          path = Path('candidate/contrib/system_stats/build-windows.ps1')
+          old = b'Get-Command MSBuild.exe -CommandType Application -ErrorAction Stop)'
+          data = path.read_bytes()
+          assert data.count(old) == 1
+          path.write_bytes(data.replace(old, old[:-1] + b' | Select-Object -First 1)'))
+          subprocess.run(['git', '-C', 'candidate', 'add', '--', 'contrib/system_stats/build-windows.ps1'], check=True)
+          tree = subprocess.check_output(['git', '-C', 'candidate', 'write-tree'], text=True).strip()
+          print('Candidate tree:', tree)
+          assert tree == '5d32398f7227e4c9629ae8e301840e47efc0d377'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: Muzzammil242/IvorySQL
@@ -42,7 +56,7 @@ jobs:
           $flex = Get-ChildItem "$env:RUNNER_TEMP/winflex" -File -Recurse -Filter win_flex.exe | Select-Object -First 1
           if (-not $flex) { throw 'win_flex.exe not found' }
           Add-Content $env:GITHUB_PATH $flex.DirectoryName
-      - name: Build Windows SDK, run the signed script, and test the installed extension
+      - name: Build Windows SDK, test duplicate MSBuild selection, and verify the installed extension
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
@@ -64,6 +78,7 @@ jobs:
           $script = './candidate/contrib/system_stats/build-windows.ps1'
           $smoke = './candidate/contrib/system_stats/smoke.sql'
           $env:CL = '/nologo'
+          if (@(Get-Command MSBuild.exe -CommandType Application).Count -lt 2) { throw 'Two MSBuild tools are needed to cover the regression' }
           & $script -PgConfig "$bin/pg_config.exe" -SourceDir ./stats -BuildDir "$build only"
           if (!(Test-Path -LiteralPath "$build only/bin/system_stats.dll")) { throw 'Build-only DLL missing' }
           if (Test-Path -LiteralPath "$pkglib/system_stats.dll") { throw 'Build-only touched SDK' }
